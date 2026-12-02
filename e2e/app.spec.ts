@@ -187,6 +187,24 @@ test("queued identity shows its own loading stage and automatically opens the re
 	expect(loadedBeforeReady).toBe(false);
 });
 
+test("queued lookup survives a temporary status outage without asking the user to retry", async ({ page }) => {
+	let gets = 0;
+	await page.route(RESOLUTION_API, async route => {
+		if (route.request().method() === "POST") {
+			await route.fulfill({status: 202, json: {state: "awaiting_source", linkedRegistrations: 0}});
+			return;
+		}
+		gets++;
+		if (gets === 2) { await route.fulfill({status: 503, body: "Updating"}); return; }
+		await route.fulfill({json: gets < 3 ? {state: "unresolved", linkedRegistrations: 0} : {state: "complete", linkedRegistrations: 1}});
+	});
+	await page.goto(`/athletes/${FIRST}`);
+	await expect(page.getByText("Waiting for identity lookup…", {exact: true})).toBeVisible();
+	await expect(page.getByRole("heading", {name: "First Wrestler", exact: true})).toBeVisible({timeout: 20000});
+	await expect(page.getByRole("alert")).toHaveCount(0);
+	expect(gets).toBe(3);
+});
+
 test("search can recover after an API error", async ({ page }) => {
 	await page.route("https://api.flowrestling.org/**", route => {
 		if (new URL(route.request().url()).searchParams.get("q") === "Failure") return route.fulfill({ status: 503, body: "Unavailable" });

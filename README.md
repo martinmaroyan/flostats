@@ -23,6 +23,9 @@ directory `dist`. The committed `.env.production` selects the archive API.
 Flo session cookies stay on the scraper host and are never included in this app.
 Profiles awaiting identity mapping show a loading stage and check for results
 automatically; profiles with existing mappings load directly.
+Queued lookups keep checking until ready or the user leaves the page. Temporary
+status-service failures reconnect automatically, and the progress bar reflects
+downloaded records rather than elapsed time.
 
 Validation:
 

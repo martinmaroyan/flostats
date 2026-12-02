@@ -225,7 +225,7 @@ export default function Athletes() {
 
 		void (async () => {
 			try {
-				nprogress.start();
+				nprogress.reset();
 				const { aliases, canonicalId, wrestlers: wrestlersResponse, bouts: boutsResponse, basicInfo } = await fetchMergedAthleteData(
 					id,
 					progress => {

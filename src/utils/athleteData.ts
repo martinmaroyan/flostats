@@ -1,5 +1,5 @@
 import dayjs from "dayjs";
-import FloAPI from "../api/FloAPI";
+import FloAPI, { IdentityStatusUnavailableError } from "../api/FloAPI";
 import { BoutObject } from "../api/types/objects/bout";
 import { EventObject } from "../api/types/objects/event";
 import { TeamAttributes, TeamObject } from "../api/types/objects/team";
@@ -26,7 +26,6 @@ type LoadCountCallback = (kind: "wrestlers" | "bouts", loaded: number, total: nu
 type ProgressCallback = (progress: number) => void;
 export type IdentityLookupStage = "checking" | "waiting" | "loading";
 export const IDENTITY_POLL_INTERVAL_MS = 5_000;
-export const IDENTITY_WAIT_LIMIT_MS = 120_000;
 type AthleteLoadOptions = {
 	signal?: AbortSignal;
 	onLookupStage?: (stage: IdentityLookupStage) => void;
@@ -46,18 +45,28 @@ async function resolveAvailableAliases(ids: string[], { signal, onLookupStage }:
 	const abort = () => controller.abort(signal?.reason);
 	if (signal?.aborted) abort();
 	else signal?.addEventListener("abort", abort, { once: true });
-	const timeoutError = new Error("The identity lookup is still pending. Try again in a moment.");
-	const timeout = setTimeout(() => controller.abort(timeoutError), IDENTITY_WAIT_LIMIT_MS);
 	try {
 		controller.signal.throwIfAborted();
 		onLookupStage?.("checking");
-		let availability = await Promise.all(ids.map(id => FloAPI.prepareArchiveIdentity(id, controller.signal)));
+		const prepared = new Set<string>();
+		const check = async (id: string) => {
+			try {
+				if (prepared.has(id)) return await FloAPI.checkArchiveIdentity(id, controller.signal);
+				const ready = await FloAPI.prepareArchiveIdentity(id, controller.signal);
+				prepared.add(id);
+				return ready;
+			} catch (error) {
+				if (error instanceof IdentityStatusUnavailableError) return false;
+				throw error;
+			}
+		};
+		let availability = await Promise.all(ids.map(check));
 		// Don't hold an existing merged profile back because one of its other IDs is unresolved.
 		if (!availability.some(Boolean)) {
 			onLookupStage?.("waiting");
 			while (!availability.some(Boolean)) {
 				await pollDelay(IDENTITY_POLL_INTERVAL_MS, controller.signal);
-				availability = await Promise.all(ids.map(id => FloAPI.checkArchiveIdentity(id, controller.signal)));
+				availability = await Promise.all(ids.map(check));
 				controller.signal.throwIfAborted();
 			}
 		}
@@ -68,7 +77,6 @@ async function resolveAvailableAliases(ids: string[], { signal, onLookupStage }:
 		if (controller.signal.aborted) throw controller.signal.reason;
 		throw error;
 	} finally {
-		clearTimeout(timeout);
 		signal?.removeEventListener("abort", abort);
 		controller.abort();
 	}

@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import FloAPI from "../api/FloAPI";
+import FloAPI, { IdentityStatusUnavailableError } from "../api/FloAPI";
 import { WrestlerObject } from "../api/types/objects/wrestler";
-import { AthleteBouts, AthleteWrestlers, fetchMergedAthleteData, IdentityLookupStage, IDENTITY_POLL_INTERVAL_MS, IDENTITY_WAIT_LIMIT_MS } from "./athleteData";
+import { AthleteBouts, AthleteWrestlers, fetchMergedAthleteData, IdentityLookupStage, IDENTITY_POLL_INTERVAL_MS } from "./athleteData";
 import { mergeIds } from "./aliases";
 import { findCommonOpponents, findHeadToHeadMatches } from "./commonOpponents";
 import { lookup, PlacementIndex } from "./placementIndex";
@@ -83,18 +83,49 @@ it("waits for a queued identity before loading registrations and bouts", async (
 	} finally { vi.useRealTimers(); }
 });
 
-it("stops polling when the lookup times out", async () => {
+it("keeps a pending lookup open until cancelled instead of imposing an overall timeout", async () => {
 	vi.useFakeTimers();
 	try {
 		vi.spyOn(FloAPI, "prepareArchiveIdentity").mockResolvedValue(false);
 		const check = vi.spyOn(FloAPI, "checkArchiveIdentity").mockResolvedValue(false);
-		const pending = fetchMergedAthleteData("athlete");
-		const result = expect(pending).rejects.toThrow("still pending");
-		await vi.advanceTimersByTimeAsync(IDENTITY_WAIT_LIMIT_MS);
+		const controller = new AbortController();
+		const pending = fetchMergedAthleteData("athlete", undefined, undefined, {signal: controller.signal});
+		const result = expect(pending).rejects.toMatchObject({name: "AbortError"});
+		await vi.advanceTimersByTimeAsync(600_000);
+		expect(check).toHaveBeenCalledTimes(120);
+		controller.abort();
 		await result;
 		const count = check.mock.calls.length;
 		await vi.advanceTimersByTimeAsync(IDENTITY_POLL_INTERVAL_MS * 2);
 		expect(check).toHaveBeenCalledTimes(count);
+	} finally { vi.useRealTimers(); }
+});
+
+it("continues past two minutes and opens a completed lookup without manual retry", async () => {
+	vi.useFakeTimers();
+	try {
+		vi.spyOn(FloAPI, "prepareArchiveIdentity").mockResolvedValue(false);
+		let checks = 0;
+		vi.spyOn(FloAPI, "checkArchiveIdentity").mockImplementation(() => Promise.resolve(++checks >= 25));
+		vi.spyOn(FloAPI, "fetchAllWrestlers").mockResolvedValue({data: [], included: [], meta: {total: 0}} as unknown as AthleteWrestlers);
+		vi.spyOn(FloAPI, "fetchAllBouts").mockResolvedValue({data: [], included: [], meta: {total: 0}} as unknown as AthleteBouts);
+		const pending = fetchMergedAthleteData("athlete");
+		await vi.advanceTimersByTimeAsync(125_000);
+		expect((await pending).canonicalId).toBe("athlete");
+	} finally { vi.useRealTimers(); }
+});
+
+it("keeps waiting through a temporary service failure without submitting duplicate queue jobs", async () => {
+	vi.useFakeTimers();
+	try {
+		const prepare = vi.spyOn(FloAPI, "prepareArchiveIdentity").mockResolvedValue(false);
+		vi.spyOn(FloAPI, "checkArchiveIdentity").mockRejectedValueOnce(new IdentityStatusUnavailableError("temporary")).mockResolvedValueOnce(true);
+		vi.spyOn(FloAPI, "fetchAllWrestlers").mockResolvedValue({data: [], included: [], meta: {total: 0}} as unknown as AthleteWrestlers);
+		vi.spyOn(FloAPI, "fetchAllBouts").mockResolvedValue({data: [], included: [], meta: {total: 0}} as unknown as AthleteBouts);
+		const pending = fetchMergedAthleteData("athlete");
+		await vi.advanceTimersByTimeAsync(10_000);
+		await pending;
+		expect(prepare).toHaveBeenCalledTimes(1);
 	} finally { vi.useRealTimers(); }
 });
 

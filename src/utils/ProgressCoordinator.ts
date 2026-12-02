@@ -116,7 +116,7 @@ export class ProgressCoordinator {
    */
 	start(): void {
 		this.currentProgress = 0;
-		nprogress.start();
+		nprogress.reset();
 	}
 
 	/**

@@ -17,6 +17,12 @@ export const LIVE_DATA_UNAVAILABLE = "FloWrestling has restricted access to prev
 const archiveSetting: unknown = import.meta.env.VITE_FLOSTATS_API_URL;
 export const ARCHIVE_API = typeof archiveSetting === "string" ? archiveSetting.replace(/\/$/, "") : "";
 type IdentityResolution = { state: string; linkedRegistrations?: number };
+export class IdentityStatusUnavailableError extends Error {}
+class RequestFailure extends Error {
+	constructor(message: string, readonly retryable = false) { super(message); }
+}
+const transientStatuses = new Set([408, 429, 500, 502, 503, 504]);
+const identityReady = (result: IdentityResolution) => result.state === "complete" || (result.state === "linked" && (result.linkedRegistrations ?? 0) > 0);
 
 function archiveUrl(url: string): string {
 	if (!ARCHIVE_API) return url;
@@ -34,8 +40,18 @@ export default class FloAPI {
 		return this.fetchWithProgress<SearchResultsTyped<T>>(`https://api.flowrestling.org/api/experiences/web/legacy-core/search?site_id=2&version=1.33.2&limit=${limit}&view=global-search-web&fields=data%3C1%3E&q=${encodeURIComponent(name)}&page=${page}&type=person` + (useOfp ? "&useOfp=true" : ""), onProgress);
 	}
 
-	public static fetchWithProgress<T>(url: string, onProgress?: (progress: number) => void): Promise<T> {
+	public static async fetchWithProgress<T>(url: string, onProgress?: (progress: number) => void): Promise<T> {
 		if (isDemoMode()) return import("../demo/provider").then(provider => provider.demoRequest<T>(url, onProgress));
+		const archiveRequest = Boolean(ARCHIVE_API) && archiveUrl(url).startsWith(ARCHIVE_API + "/");
+		for (let attempt = 0; ; attempt++) {
+			try { return await this.fetchOnce<T>(url, onProgress); } catch (error) {
+				if (!archiveRequest || !(error instanceof RequestFailure) || !error.retryable || attempt >= 2) throw error;
+				await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
+			}
+		}
+	}
+
+	private static fetchOnce<T>(url: string, onProgress?: (progress: number) => void): Promise<T> {
 		return new Promise((resolve, reject) => {
 			const xhr = new XMLHttpRequest();
 			xhr.open("GET", archiveUrl(url), true);
@@ -56,7 +72,7 @@ export default class FloAPI {
 			});
 			xhr.addEventListener("load", () => {
 				if (xhr.status < 200 || xhr.status >= 300) {
-					reject(new Error(xhr.status === 401 ? LIVE_DATA_UNAVAILABLE : `Request failed (${xhr.status})`));
+					reject(new RequestFailure(xhr.status === 401 ? LIVE_DATA_UNAVAILABLE : `Request failed (${xhr.status})`, transientStatuses.has(xhr.status)));
 					return;
 				}
 				try {
@@ -67,35 +83,48 @@ export default class FloAPI {
 					reject(new Error("The API returned invalid JSON"));
 				}
 			});
-			xhr.addEventListener("error", () => reject(new Error("Network request failed")));
-			xhr.addEventListener("timeout", () => reject(new Error("Network request timed out")));
+			xhr.addEventListener("error", () => reject(new RequestFailure("Network request failed", true)));
+			xhr.addEventListener("timeout", () => reject(new RequestFailure("Network request timed out", true)));
 			xhr.addEventListener("abort", () => reject(new Error("Network request was cancelled")));
 			xhr.send();
 		});
 	}
 
-	private static async readIdentityResolution(id: string, signal?: AbortSignal): Promise<IdentityResolution> {
-		const response = await fetch(ARCHIVE_API + "/resolution?identityPersonId=" + encodeURIComponent(id), signal ? { signal } : undefined);
-		if (!response.ok) throw new Error("Match history is temporarily unavailable. Please try again later.");
-		return await response.json() as IdentityResolution;
+	private static async readIdentityResolution(id: string, signal?: AbortSignal, queue = false): Promise<IdentityResolution> {
+		const controller = new AbortController();
+		const abort = () => controller.abort(signal?.reason);
+		if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
+		const timer = setTimeout(() => controller.abort(new IdentityStatusUnavailableError("Reconnecting to the lookup service…")), 15_000);
+		try {
+			const response = await fetch(ARCHIVE_API + "/resolution?identityPersonId=" + encodeURIComponent(id),
+				{ signal: controller.signal, ...(queue ? { method: "POST" } : {}) });
+			if (!response.ok) {
+				if (transientStatuses.has(response.status)) throw new IdentityStatusUnavailableError("Reconnecting to the lookup service…");
+				throw new Error("The identity lookup service could not complete this request.");
+			}
+			return await response.json() as IdentityResolution;
+		} catch (error) {
+			if (signal?.aborted) throw signal.reason;
+			if (controller.signal.aborted || error instanceof TypeError) throw new IdentityStatusUnavailableError("Reconnecting to the lookup service…");
+			throw error;
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+		}
 	}
 
 	/** Read-only status check; polling must not enqueue the same lookup repeatedly. */
 	public static async checkArchiveIdentity(id: string, signal?: AbortSignal): Promise<boolean> {
 		if (!ARCHIVE_API || isDemoMode()) return true;
 		const result = await this.readIdentityResolution(id, signal);
-		return (result.linkedRegistrations ?? 0) > 0 || result.state === "complete";
+		return identityReady(result);
 	}
 
 	public static async prepareArchiveIdentity(id: string, signal?: AbortSignal): Promise<boolean> {
 		if (!ARCHIVE_API || isDemoMode()) return true;
 		const state = await this.readIdentityResolution(id, signal);
-		if (state.state === "complete" || ((state.linkedRegistrations ?? 0) > 0 && state.state !== "evidence_ready")) return true;
-		const url = ARCHIVE_API + "/resolution?identityPersonId=" + encodeURIComponent(id);
-		const queued = await fetch(url, { method: "POST", ...(signal ? { signal } : {}) });
-		if (!queued.ok) throw new Error("The identity lookup queue is temporarily unavailable. Please try again later.");
-		const result = await queued.json() as IdentityResolution;
-		return (result.linkedRegistrations ?? 0) > 0 || result.state === "complete";
+		if (identityReady(state)) return true;
+		return identityReady(await this.readIdentityResolution(id, signal, true));
 	}
 
 	public static fetchWithProgressTyped<O extends FloObject, R extends Relationship | void, I = Exclude<FloObject, O> | void>(url: string, onProgress?: (progress: number) => void): Promise<BaseResponse<O, R, I>> {

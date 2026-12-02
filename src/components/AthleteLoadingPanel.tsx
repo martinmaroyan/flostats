@@ -27,6 +27,7 @@ export function IdentityLookupStatus({ stage, label = "Identity lookup" }: { sta
 			</Group>
 			{stage === "loading" ? <Progress value={100} /> : <Group gap="xs"><Loader size="xs" /><Text size="xs" c="dimmed">{stage === "waiting" ? "Waiting for identity lookup…" : "Checking identity…"}</Text></Group>}
 			{stage === "waiting" && <Text size="xs" c="dimmed">Checking for results automatically.</Text>}
+			{stage === "waiting" && elapsed >= 120 && <Text size="xs" c="dimmed">The lookup is taking longer than usual. You can leave this page open.</Text>}
 		</Stack>
 	);
 }
