@@ -2,7 +2,10 @@
 
 FloStats is a React and TypeScript SPA for searching FloWrestling athletes, viewing
 match history and placements, comparing wrestlers, and calculating MIAA seeding
-criteria. It reads public FloWrestling APIs directly; no backend is required.
+criteria. Production reads match history and registration mappings from the
+Cloudflare archive API at `https://api.flostats.com`. Name search uses Flo's public
+search service. The local scraper maintains the archive and synchronizes verified
+identity links and completed event imports to Cloudflare D1.
 
 Use pnpm to install and run the app:
 
@@ -10,6 +13,16 @@ Use pnpm to install and run the app:
 pnpm install --frozen-lockfile
 pnpm dev
 ```
+
+Open `/demo` for local UI development with synthetic records. Browser tests use
+API fixtures; real archive integration can be tested on a Cloudflare Pages preview.
+
+Production deploys from `main` through the `flostats-vite` Cloudflare Pages
+project. Use the Vite framework preset, build command `pnpm build`, and output
+directory `dist`. The committed `.env.production` selects the archive API.
+Flo session cookies stay on the scraper host and are never included in this app.
+Profiles awaiting identity mapping show a loading stage and check for results
+automatically; profiles with existing mappings load directly.
 
 Validation:
 
